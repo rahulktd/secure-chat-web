@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import nacl from 'tweetnacl';
 import util from 'tweetnacl-util';
 
@@ -12,7 +12,6 @@ const STORAGE_KEYS = {
   logsPrefix: 'term_msg_logs_',
 };
 
-// Replace this with your exact Hugging Face URL base
 const API_BASE_URL = 'https://rahulktd-secure-terminal-chat.hf.space';
 const WS_BASE_URL = 'wss://rahulktd-secure-terminal-chat.hf.space';
 
@@ -41,7 +40,7 @@ function loadRoomLogs(room, hasToken) {
   }
 
   return hasToken
-    ? ['System: Session restored. Click CONNECT to join room.']
+    ? ['System: Session restored. Reconnecting to room...']
     : [];
 }
 
@@ -62,12 +61,15 @@ function App() {
   const [msgInput, setMsgInput] = useState('');
   const [logs, setLogs] = useState(() => loadRoomLogs(initialRoom, Boolean(savedToken)));
   const [isConnected, setIsConnected] = useState(false);
+  const [hasPeerKey, setHasPeerKey] = useState(false);
 
   const ws = useRef(null);
   const myKeys = useRef(null);
   const peerKey = useRef(null);
   const logEndRef = useRef(null);
   const isFirstRoomSync = useRef(true);
+  const hasAutoConnected = useRef(false);
+  const intentionalClose = useRef(false);
 
   // Auto-scroll chat
   useEffect(() => {
@@ -109,23 +111,160 @@ function App() {
     }
   }, [logs, roomCode]);
 
+  const addLog = useCallback((msg) => {
+    setLogs((prev) => [...prev, msg]);
+  }, []);
+
+  const sendPublicKey = useCallback(() => {
+    if (!ws.current || ws.current.readyState !== WebSocket.OPEN || !myKeys.current) return;
+    ws.current.send(
+      JSON.stringify({
+        type: 'key_exchange',
+        public_key: toHex(myKeys.current.publicKey),
+      })
+    );
+  }, []);
+
+  const joinRoom = useCallback((targetRoom) => {
+    const cleanRoom = (targetRoom ?? roomCode).trim().toUpperCase();
+    if (!cleanRoom || !token) return;
+
+    if (ws.current && ws.current.readyState !== WebSocket.CLOSED) {
+      intentionalClose.current = true;
+      ws.current.close();
+    }
+
+    intentionalClose.current = false;
+    peerKey.current = null;
+    setHasPeerKey(false);
+
+    myKeys.current = nacl.box.keyPair();
+    const myPublicKeyHex = toHex(myKeys.current.publicKey);
+
+    const uri = `${WS_BASE_URL}/ws/chat/${cleanRoom}/?token=${token}`;
+    const socket = new WebSocket(uri);
+    ws.current = socket;
+
+    socket.onopen = () => {
+      setIsConnected(true);
+      addLog(`System: Connected to room ${cleanRoom}. Exchanging keys...`);
+      socket.send(JSON.stringify({ type: 'key_exchange', public_key: myPublicKeyHex }));
+      socket.send(JSON.stringify({ type: 'rekey_request', public_key: myPublicKeyHex }));
+    };
+
+    socket.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+
+      if (data.type === 'key_exchange') {
+        if (data.public_key && data.public_key !== myPublicKeyHex) {
+          const incomingPeerKey = fromHex(data.public_key);
+          const isNewOrChanged =
+            !peerKey.current || toHex(peerKey.current) !== data.public_key;
+
+          peerKey.current = incomingPeerKey;
+          setHasPeerKey(true);
+
+          if (isNewOrChanged) {
+            addLog('System: Peer key synchronized. E2EE ready.');
+            socket.send(JSON.stringify({ type: 'key_exchange', public_key: myPublicKeyHex }));
+          }
+        }
+      }
+      else if (data.type === 'rekey_request') {
+        if (data.public_key && data.public_key !== myPublicKeyHex) {
+          peerKey.current = fromHex(data.public_key);
+          setHasPeerKey(true);
+          socket.send(JSON.stringify({ type: 'key_exchange', public_key: myPublicKeyHex }));
+        }
+      }
+      else if (data.type === 'encrypted_message') {
+        if (data.sender_key !== myPublicKeyHex) {
+          if (!peerKey.current) {
+            socket.send(JSON.stringify({ type: 'rekey_request', public_key: myPublicKeyHex }));
+            addLog('System: Received message before key sync; requesting peer key...');
+            return;
+          }
+
+          try {
+            const payloadBytes = fromHex(data.payload);
+            const nonce = payloadBytes.slice(0, nacl.box.nonceLength);
+            const ciphertext = payloadBytes.slice(nacl.box.nonceLength);
+            const decryptedBytes = nacl.box.open(
+              ciphertext,
+              nonce,
+              peerKey.current,
+              myKeys.current.secretKey
+            );
+
+            if (decryptedBytes) {
+              addLog(`[Incoming] ${util.encodeUTF8(decryptedBytes)}`);
+            } else {
+              addLog('System: Could not decrypt message (stale key). Requesting re-exchange...');
+              peerKey.current = null;
+              setHasPeerKey(false);
+              socket.send(JSON.stringify({ type: 'rekey_request', public_key: myPublicKeyHex }));
+            }
+          } catch (e) {
+            addLog(`System: Decryption error - ${e.message}`);
+          }
+        }
+      }
+    };
+
+    socket.onerror = () => {
+      addLog('System: Connection Error or Unauthorized.');
+    };
+
+    socket.onclose = (event) => {
+      setIsConnected(false);
+      peerKey.current = null;
+      setHasPeerKey(false);
+
+      if (!intentionalClose.current) {
+        addLog('System: Disconnected.');
+      }
+      intentionalClose.current = false;
+
+      if (event.code === 4001) {
+        localStorage.removeItem(STORAGE_KEYS.token);
+        localStorage.removeItem(STORAGE_KEYS.username);
+        setToken(null);
+        setIsLoggedIn(false);
+      }
+    };
+  }, [addLog, roomCode, token]);
+
+  // Automatically reconnect once on page load if token and roomCode are present
+  useEffect(() => {
+    if (hasAutoConnected.current) return;
+    if (isLoggedIn && token && initialRoom) {
+      hasAutoConnected.current = true;
+      joinRoom(initialRoom);
+    }
+  }, [initialRoom, isLoggedIn, joinRoom, token]);
+
   // Clean up WebSocket on unmount
   useEffect(() => {
     return () => {
-      if (ws.current) ws.current.close();
+      if (ws.current) {
+        intentionalClose.current = true;
+        ws.current.close();
+      }
     };
   }, []);
 
-  const addLog = (msg) => setLogs((prev) => [...prev, msg]);
-
   const handleLogout = () => {
-    if (ws.current) ws.current.close();
+    if (ws.current) {
+      intentionalClose.current = true;
+      ws.current.close();
+    }
     localStorage.removeItem(STORAGE_KEYS.token);
     localStorage.removeItem(STORAGE_KEYS.username);
     setToken(null);
     setUsername('');
     setIsLoggedIn(false);
     setIsConnected(false);
+    setHasPeerKey(false);
     peerKey.current = null;
     setLogs([]);
   };
@@ -171,77 +310,11 @@ function App() {
     setRoomCode(newCode);
   };
 
-  const joinRoom = () => {
-    if (!roomCode.trim() || !token) return;
-
-    if (ws.current && ws.current.readyState !== WebSocket.CLOSED) {
-      ws.current.close();
-    }
-
-    myKeys.current = nacl.box.keyPair();
-    const myPublicKeyHex = toHex(myKeys.current.publicKey);
-
-    // Inject the JWT token into the WebSocket URL
-    const uri = `${WS_BASE_URL}/ws/chat/${roomCode}/?token=${token}`;
-    ws.current = new WebSocket(uri);
-
-    ws.current.onopen = () => {
-      setIsConnected(true);
-      addLog(`System: Connected to room ${roomCode}. Waiting for peer...`);
-      ws.current.send(JSON.stringify({ type: 'key_exchange', public_key: myPublicKeyHex }));
-    };
-
-    ws.current.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-
-      if (data.type === 'key_exchange') {
-        if (data.public_key !== myPublicKeyHex) {
-          if (!peerKey.current) {
-            peerKey.current = fromHex(data.public_key);
-            addLog('System: Peer connected! E2EE established. You can now chat.');
-            ws.current.send(JSON.stringify({ type: 'key_exchange', public_key: myPublicKeyHex }));
-          }
-        }
-      }
-      else if (data.type === 'encrypted_message') {
-        if (data.sender_key !== myPublicKeyHex && peerKey.current) {
-          try {
-            const payloadBytes = fromHex(data.payload);
-            const nonce = payloadBytes.slice(0, nacl.box.nonceLength);
-            const ciphertext = payloadBytes.slice(nacl.box.nonceLength);
-            const decryptedBytes = nacl.box.open(ciphertext, nonce, peerKey.current, myKeys.current.secretKey);
-
-            if (decryptedBytes) {
-              addLog(`[Incoming] ${util.encodeUTF8(decryptedBytes)}`);
-            } else {
-              addLog('System: Failed to decrypt message.');
-            }
-          } catch (e) {
-            addLog(`System: Decryption error - ${e.message}`);
-          }
-        }
-      }
-    };
-
-    ws.current.onerror = () => addLog('System: Connection Error or Unauthorized.');
-    ws.current.onclose = (event) => {
-      addLog('System: Disconnected.');
-      setIsConnected(false);
-      peerKey.current = null;
-
-      // Clear saved session only if backend explicitly rejects token with 4001
-      if (event.code === 4001) {
-        localStorage.removeItem(STORAGE_KEYS.token);
-        localStorage.removeItem(STORAGE_KEYS.username);
-        setToken(null);
-        setIsLoggedIn(false);
-      }
-    };
-  };
-
   const sendMessage = (e) => {
     e.preventDefault();
-    if (!msgInput.trim() || !peerKey.current || !ws.current) return;
+    if (!msgInput.trim() || !peerKey.current || !ws.current || ws.current.readyState !== WebSocket.OPEN) {
+      return;
+    }
 
     const formattedMessage = `${username}: ${msgInput}`;
 
@@ -314,9 +387,15 @@ function App() {
             style={{ padding: '8px 15px', background: '#000', color: '#00ff00', border: '1px solid #333', outline: 'none', width: '100px', textAlign: 'center' }}
           />
           
-          <button onClick={joinRoom} disabled={isConnected} style={{ padding: '8px 20px', background: isConnected ? '#555' : '#00ff00', color: '#000', cursor: isConnected ? 'not-allowed' : 'pointer', fontWeight: 'bold', border: 'none' }}>
+          <button onClick={() => joinRoom()} disabled={isConnected} style={{ padding: '8px 20px', background: isConnected ? '#555' : '#00ff00', color: '#000', cursor: isConnected ? 'not-allowed' : 'pointer', fontWeight: 'bold', border: 'none' }}>
             {isConnected ? 'CONNECTED' : 'CONNECT'}
           </button>
+
+          {isConnected && (
+            <button onClick={sendPublicKey} style={{ padding: '8px 12px', background: '#222', color: '#00ffff', cursor: 'pointer', border: '1px solid #444', fontSize: '0.85rem' }}>
+              SYNC KEY
+            </button>
+          )}
 
           <button onClick={handleLogout} style={{ padding: '8px 12px', background: '#222', color: '#ff6666', cursor: 'pointer', border: '1px solid #444', fontSize: '0.85rem' }}>
             LOGOUT
@@ -340,13 +419,13 @@ function App() {
         <form onSubmit={sendMessage} style={{ display: 'flex', gap: '15px' }}>
           <input
             type="text"
-            placeholder="Type your secure message..."
+            placeholder={hasPeerKey ? 'Type your secure message...' : 'Waiting for peer key exchange...'}
             value={msgInput}
             onChange={(e) => setMsgInput(e.target.value)}
-            disabled={!peerKey.current}
+            disabled={!hasPeerKey}
             style={{ flexGrow: 1, padding: '12px 15px', background: '#000', color: '#00ff00', border: '1px solid #333', outline: 'none', fontSize: '1rem' }}
           />
-          <button type="submit" disabled={!peerKey.current} style={{ padding: '12px 30px', background: peerKey.current ? '#00ff00' : '#333', color: '#000', cursor: peerKey.current ? 'pointer' : 'not-allowed', fontWeight: 'bold', border: 'none', fontSize: '1rem' }}>
+          <button type="submit" disabled={!hasPeerKey} style={{ padding: '12px 30px', background: hasPeerKey ? '#00ff00' : '#333', color: '#000', cursor: hasPeerKey ? 'pointer' : 'not-allowed', fontWeight: 'bold', border: 'none', fontSize: '1rem' }}>
             SEND
           </button>
         </form>
