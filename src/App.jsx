@@ -9,6 +9,7 @@ const STORAGE_KEYS = {
   token: 'term_msg_access_token',
   username: 'term_msg_username',
   room: 'term_msg_room_code',
+  logsPrefix: 'term_msg_logs_',
 };
 
 // Replace this with your exact Hugging Face URL base
@@ -23,9 +24,31 @@ function getInitialRoomCode() {
   return (localStorage.getItem(STORAGE_KEYS.room) || '').toUpperCase();
 }
 
+function loadRoomLogs(room, hasToken) {
+  const cleanRoom = (room || '').trim().toUpperCase();
+  if (cleanRoom) {
+    try {
+      const raw = sessionStorage.getItem(`${STORAGE_KEYS.logsPrefix}${cleanRoom}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignore malformed sessionStorage entries
+    }
+  }
+
+  return hasToken
+    ? ['System: Session restored. Click CONNECT to join room.']
+    : [];
+}
+
 function App() {
   const savedToken = localStorage.getItem(STORAGE_KEYS.token) || '';
   const savedUsername = localStorage.getItem(STORAGE_KEYS.username) || '';
+  const initialRoom = getInitialRoomCode();
 
   // --- Auth State ---
   const [isLoggedIn, setIsLoggedIn] = useState(Boolean(savedToken));
@@ -35,26 +58,23 @@ function App() {
   const [loginError, setLoginError] = useState('');
 
   // --- Chat State ---
-  const [roomCode, setRoomCode] = useState(getInitialRoomCode);
+  const [roomCode, setRoomCode] = useState(initialRoom);
   const [msgInput, setMsgInput] = useState('');
-  const [logs, setLogs] = useState(() =>
-    savedToken
-      ? ['System: Session restored. Click CONNECT to join room.']
-      : []
-  );
+  const [logs, setLogs] = useState(() => loadRoomLogs(initialRoom, Boolean(savedToken)));
   const [isConnected, setIsConnected] = useState(false);
 
   const ws = useRef(null);
   const myKeys = useRef(null);
   const peerKey = useRef(null);
   const logEndRef = useRef(null);
+  const isFirstRoomSync = useRef(true);
 
   // Auto-scroll chat
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [logs]);
 
-  // Keep roomCode synced with localStorage and URL query string
+  // Keep roomCode synced with localStorage, URL query string, and per-room logs
   useEffect(() => {
     const cleanRoom = roomCode.trim().toUpperCase();
     const url = new URL(window.location.href);
@@ -68,7 +88,26 @@ function App() {
     }
 
     window.history.replaceState({}, '', url.toString());
-  }, [roomCode]);
+
+    if (isFirstRoomSync.current) {
+      isFirstRoomSync.current = false;
+      return;
+    }
+
+    setLogs(loadRoomLogs(cleanRoom, Boolean(token)));
+  }, [roomCode, token]);
+
+  // Persist current room's logs whenever they change
+  useEffect(() => {
+    const cleanRoom = roomCode.trim().toUpperCase();
+    if (!cleanRoom) return;
+
+    try {
+      sessionStorage.setItem(`${STORAGE_KEYS.logsPrefix}${cleanRoom}`, JSON.stringify(logs));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [logs, roomCode]);
 
   // Clean up WebSocket on unmount
   useEffect(() => {
