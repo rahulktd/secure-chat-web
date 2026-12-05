@@ -128,9 +128,9 @@ function App() {
   const joinRoom = useCallback((targetRoom) => {
     const cleanRoom = (targetRoom ?? roomCode).trim().toUpperCase();
     if (!cleanRoom) {
-    addLog('System: Enter or generate a room code before connecting.');
-    return;
-  }
+      addLog('System: Enter or generate a room code before connecting.');
+      return;
+    }
 
     if (ws.current && ws.current.readyState !== WebSocket.CLOSED) {
       intentionalClose.current = true;
@@ -287,15 +287,25 @@ function App() {
       if (response.ok) {
         const data = await response.json();
         const cleanUser = username.trim();
+        const activeRoom = roomCode.trim().toUpperCase();
 
         localStorage.setItem(STORAGE_KEYS.token, data.access);
         localStorage.setItem(STORAGE_KEYS.username, cleanUser);
+
+        const existingRoomLogs = activeRoom
+          ? loadRoomLogs(activeRoom, true).filter(
+              (line) => line !== 'System: Session restored. Reconnecting to room...'
+            )
+          : [];
 
         setUsername(cleanUser);
         setToken(data.access);
         setIsLoggedIn(true);
         setPassword('');
-        setLogs(['System: Authentication successful. Ready to connect...']);
+        setLogs([
+          ...existingRoomLogs,
+          'System: Authentication successful. Ready to connect...',
+        ]);
       } else {
         setLoginError('Invalid credentials. Access denied.');
       }
