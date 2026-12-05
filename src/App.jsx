@@ -127,7 +127,10 @@ function App() {
 
   const joinRoom = useCallback((targetRoom) => {
     const cleanRoom = (targetRoom ?? roomCode).trim().toUpperCase();
-    if (!cleanRoom || !token) return;
+    if (!cleanRoom) {
+    addLog('System: Enter or generate a room code before connecting.');
+    return;
+  }
 
     if (ws.current && ws.current.readyState !== WebSocket.CLOSED) {
       intentionalClose.current = true;
