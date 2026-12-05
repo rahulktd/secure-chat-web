@@ -5,22 +5,43 @@ import util from 'tweetnacl-util';
 const toHex = (bytes) => Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
 const fromHex = (hex) => new Uint8Array(hex.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
 
+const STORAGE_KEYS = {
+  token: 'term_msg_access_token',
+  username: 'term_msg_username',
+  room: 'term_msg_room_code',
+};
+
 // Replace this with your exact Hugging Face URL base
 const API_BASE_URL = 'https://rahulktd-secure-terminal-chat.hf.space';
 const WS_BASE_URL = 'wss://rahulktd-secure-terminal-chat.hf.space';
 
+function getInitialRoomCode() {
+  const params = new URLSearchParams(window.location.search);
+  const urlRoom = params.get('room')?.trim();
+  if (urlRoom) return urlRoom.toUpperCase();
+
+  return (localStorage.getItem(STORAGE_KEYS.room) || '').toUpperCase();
+}
+
 function App() {
+  const savedToken = localStorage.getItem(STORAGE_KEYS.token) || '';
+  const savedUsername = localStorage.getItem(STORAGE_KEYS.username) || '';
+
   // --- Auth State ---
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
-  const [token, setToken] = useState(null);
-  const [username, setUsername] = useState('');
+  const [isLoggedIn, setIsLoggedIn] = useState(Boolean(savedToken));
+  const [token, setToken] = useState(savedToken || null);
+  const [username, setUsername] = useState(savedUsername);
   const [password, setPassword] = useState('');
   const [loginError, setLoginError] = useState('');
 
   // --- Chat State ---
-  const [roomCode, setRoomCode] = useState('');
+  const [roomCode, setRoomCode] = useState(getInitialRoomCode);
   const [msgInput, setMsgInput] = useState('');
-  const [logs, setLogs] = useState([]);
+  const [logs, setLogs] = useState(() =>
+    savedToken
+      ? ['System: Session restored. Click CONNECT to join room.']
+      : []
+  );
   const [isConnected, setIsConnected] = useState(false);
 
   const ws = useRef(null);
@@ -33,13 +54,24 @@ function App() {
     logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [logs]);
 
-  // Check URL for room code on load
+  // Keep roomCode synced with localStorage and URL query string
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const urlRoom = params.get('room');
-    if (urlRoom) {
-      setRoomCode(urlRoom.toUpperCase());
+    const cleanRoom = roomCode.trim().toUpperCase();
+    const url = new URL(window.location.href);
+
+    if (cleanRoom) {
+      localStorage.setItem(STORAGE_KEYS.room, cleanRoom);
+      url.searchParams.set('room', cleanRoom);
+    } else {
+      localStorage.removeItem(STORAGE_KEYS.room);
+      url.searchParams.delete('room');
     }
+
+    window.history.replaceState({}, '', url.toString());
+  }, [roomCode]);
+
+  // Clean up WebSocket on unmount
+  useEffect(() => {
     return () => {
       if (ws.current) ws.current.close();
     };
@@ -47,7 +79,19 @@ function App() {
 
   const addLog = (msg) => setLogs((prev) => [...prev, msg]);
 
-  // --- NEW: The HTTP Login Handshake ---
+  const handleLogout = () => {
+    if (ws.current) ws.current.close();
+    localStorage.removeItem(STORAGE_KEYS.token);
+    localStorage.removeItem(STORAGE_KEYS.username);
+    setToken(null);
+    setUsername('');
+    setIsLoggedIn(false);
+    setIsConnected(false);
+    peerKey.current = null;
+    setLogs([]);
+  };
+
+  // --- The HTTP Login Handshake ---
   const handleLogin = async (e) => {
     e.preventDefault();
     setLoginError('');
@@ -61,8 +105,15 @@ function App() {
 
       if (response.ok) {
         const data = await response.json();
-        setToken(data.access); // Save the JWT in memory
-        setIsLoggedIn(true);   // Unlock the chat UI
+        const cleanUser = username.trim();
+
+        localStorage.setItem(STORAGE_KEYS.token, data.access);
+        localStorage.setItem(STORAGE_KEYS.username, cleanUser);
+
+        setUsername(cleanUser);
+        setToken(data.access);
+        setIsLoggedIn(true);
+        setPassword('');
         setLogs(['System: Authentication successful. Ready to connect...']);
       } else {
         setLoginError('Invalid credentials. Access denied.');
@@ -79,13 +130,10 @@ function App() {
       newCode += chars.charAt(Math.floor(Math.random() * chars.length));
     }
     setRoomCode(newCode);
-    window.history.pushState({}, '', `?room=${newCode}`);
   };
 
   const joinRoom = () => {
     if (!roomCode.trim() || !token) return;
-    
-    window.history.pushState({}, '', `?room=${roomCode}`);
 
     if (ws.current && ws.current.readyState !== WebSocket.CLOSED) {
       ws.current.close();
@@ -94,7 +142,7 @@ function App() {
     myKeys.current = nacl.box.keyPair();
     const myPublicKeyHex = toHex(myKeys.current.publicKey);
 
-    // --- NEW: Inject the JWT token into the WebSocket URL ---
+    // Inject the JWT token into the WebSocket URL
     const uri = `${WS_BASE_URL}/ws/chat/${roomCode}/?token=${token}`;
     ws.current = new WebSocket(uri);
 
@@ -137,10 +185,18 @@ function App() {
     };
 
     ws.current.onerror = () => addLog('System: Connection Error or Unauthorized.');
-    ws.current.onclose = () => {
+    ws.current.onclose = (event) => {
       addLog('System: Disconnected.');
       setIsConnected(false);
       peerKey.current = null;
+
+      // Clear saved session only if backend explicitly rejects token with 4001
+      if (event.code === 4001) {
+        localStorage.removeItem(STORAGE_KEYS.token);
+        localStorage.removeItem(STORAGE_KEYS.username);
+        setToken(null);
+        setIsLoggedIn(false);
+      }
     };
   };
 
@@ -148,7 +204,6 @@ function App() {
     e.preventDefault();
     if (!msgInput.trim() || !peerKey.current || !ws.current) return;
 
-    // Use the actual authenticated username
     const formattedMessage = `${username}: ${msgInput}`;
 
     const nonce = nacl.randomBytes(nacl.box.nonceLength);
@@ -204,7 +259,7 @@ function App() {
       <div style={{ padding: '15px 25px', background: '#111', borderBottom: '1px solid #333', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
         <h2 style={{ margin: 0, fontSize: '1.2rem', color: '#fff' }}>[ Secure Web Messenger ]</h2>
         
-        <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
           <span style={{ color: '#888', fontSize: '0.9rem' }}>Logged in as: <strong style={{color: '#00ffff'}}>{username}</strong></span>
 
           <button onClick={generateCode} disabled={isConnected} style={{ padding: '8px 15px', background: '#333', color: '#fff', cursor: isConnected ? 'not-allowed' : 'pointer', border: '1px solid #555', fontSize: '0.9rem' }}>
@@ -222,6 +277,10 @@ function App() {
           
           <button onClick={joinRoom} disabled={isConnected} style={{ padding: '8px 20px', background: isConnected ? '#555' : '#00ff00', color: '#000', cursor: isConnected ? 'not-allowed' : 'pointer', fontWeight: 'bold', border: 'none' }}>
             {isConnected ? 'CONNECTED' : 'CONNECT'}
+          </button>
+
+          <button onClick={handleLogout} style={{ padding: '8px 12px', background: '#222', color: '#ff6666', cursor: 'pointer', border: '1px solid #444', fontSize: '0.85rem' }}>
+            LOGOUT
           </button>
         </div>
       </div>
